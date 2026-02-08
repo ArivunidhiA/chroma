@@ -2064,7 +2064,7 @@ impl LogServer {
             }
         };
         tracing::info!("creating futures");
-        let futures = fragments
+        let fragment_futures = fragments
             .iter()
             .map(|fragment| {
                 let this = self;
@@ -2098,10 +2098,10 @@ impl LogServer {
                 }
             })
             .collect::<Vec<_>>();
-        tracing::info!("created {} futures", futures.len());
+        tracing::info!("created {} futures", fragment_futures.len());
         let try_join_all_span = tracing::info_span!("join all");
-        let record_batches = if !futures.empty() {
-            futures::future::try_join_all(futures)
+        let record_batches = if !fragment_futures.is_empty() {
+            futures::future::try_join_all(fragment_futures)
                 .instrument(try_join_all_span)
                 .await
                 .map_err(|err: Error| Status::new(err.code().into(), err.to_string()))?
