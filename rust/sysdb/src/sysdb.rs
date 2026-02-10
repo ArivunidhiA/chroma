@@ -843,6 +843,7 @@ impl Configurable<(GrpcSysDbConfig, Option<GrpcSysDbConfig>)> for GrpcSysDb {
 pub struct CollectionToGcInfo {
     pub id: CollectionUuid,
     pub tenant: String,
+    pub database: Option<DatabaseName>,
     pub name: String,
     pub version_file_path: String,
     pub lineage_file_path: Option<String>,
@@ -880,9 +881,13 @@ impl TryFrom<chroma_proto::CollectionToGcInfo> for CollectionToGcInfo {
             Err(e) => return Err(GetCollectionsToGcError::ParsingError(e)),
         };
         let collection_id = CollectionUuid(collection_uuid);
+        let database = value
+            .database_name
+            .and_then(|name| DatabaseName::new(&name));
         Ok(CollectionToGcInfo {
             id: collection_id,
             tenant: value.tenant_id,
+            database,
             name: value.name,
             version_file_path: value.version_file_path,
             lineage_file_path: value.lineage_file_path,
@@ -1605,25 +1610,44 @@ impl GrpcSysDb {
         tenant: Option<String>,
         min_versions_if_alive: Option<u64>,
     ) -> Result<Vec<CollectionToGcInfo>, GetCollectionsToGcError> {
+        let req = chroma_proto::ListCollectionsToGcRequest {
+            cutoff_time: cutoff_time.map(|t| t.into()),
+            limit,
+            tenant_id: tenant,
+            min_versions_if_alive,
+        };
+
         let res = self
             .client
-            .list_collections_to_gc(chroma_proto::ListCollectionsToGcRequest {
-                cutoff_time: cutoff_time.map(|t| t.into()),
-                limit,
-                tenant_id: tenant,
-                min_versions_if_alive,
-            })
-            .await;
+            .list_collections_to_gc(req.clone())
+            .await
+            .map_err(GetCollectionsToGcError::RequestFailed)?;
 
-        match res {
-            Ok(collections) => collections
-                .into_inner()
-                .collections
-                .into_iter()
-                .map(|collection| collection.try_into())
-                .collect::<Result<Vec<CollectionToGcInfo>, GetCollectionsToGcError>>(),
-            Err(e) => Err(GetCollectionsToGcError::RequestFailed(e)),
+        let mut collections: Vec<CollectionToGcInfo> = res
+            .into_inner()
+            .collections
+            .into_iter()
+            .map(|c| c.try_into())
+            .collect::<Result<Vec<CollectionToGcInfo>, GetCollectionsToGcError>>()?;
+
+        // This doesn't respect limit anymore:
+        // We can either adjust the second request limit based on the number of collections we got from
+        // the legacy sysdb or accept potentially getting a double of the requested limit.
+
+        // Append collections from rust-sysdb (mcmr_client) — a separate sysdb instance
+        if let Some(mcmr_client) = self._mcmr_client.as_mut() {
+            if let Ok(mcmr_res) = mcmr_client.list_collections_to_gc(req).await {
+                let mcmr_collections: Vec<CollectionToGcInfo> = mcmr_res
+                    .into_inner()
+                    .collections
+                    .into_iter()
+                    .filter_map(|c| c.try_into().ok())
+                    .collect();
+                collections.extend(mcmr_collections);
+            }
         }
+
+        Ok(collections)
     }
 
     pub async fn get_collection_to_gc(
@@ -1657,9 +1681,12 @@ impl GrpcSysDb {
 
         let collection = collections.remove(0);
 
+        let database_name = DatabaseName::new(&collection.database);
+
         Ok(CollectionToGcInfo {
             id: collection.collection_id,
             tenant: collection.tenant,
+            database: database_name,
             name: collection.name,
             version_file_path: collection.version_file_path.unwrap_or_default(),
             lineage_file_path: collection.lineage_file_path,
